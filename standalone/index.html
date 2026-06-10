@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>geoai — geolocation inference</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+      crossorigin="" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+        integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+        crossorigin=""></script>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+    max-width: 880px; margin: 2rem auto; padding: 0 1rem;
+    color: #1a1a1a; background: #fafaf9;
+  }
+  h1 { font-size: 1.4rem; margin-bottom: 0.25rem; }
+  p.sub { color: #666; margin-top: 0; font-size: 0.95rem; }
+  .drop-zone {
+    border: 2px dashed #cbd5e1; border-radius: 0.5rem;
+    padding: 3.5rem 2rem; text-align: center; cursor: pointer;
+    background: #fff; transition: all 0.15s;
+  }
+  .drop-zone:hover, .drop-zone.dragover {
+    border-color: #3b82f6; background: #eff6ff;
+  }
+  .drop-zone p { margin: 0; color: #666; }
+  .drop-zone strong { color: #1e293b; }
+  .drop-zone input[type=file] { display: none; }
+  .mode-row {
+    display: flex; gap: 1rem; margin-bottom: 0.75rem; align-items: center;
+    background: #fff; padding: 0.65rem 0.9rem; border-radius: 0.4rem;
+    box-shadow: 0 1px 2px rgba(0,0,0,.05); font-size: 0.9rem;
+  }
+  .mode-row label { display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer; }
+  .mode-row span.lab { color: #475569; font-weight: 500; margin-right: 0.4rem; }
+  .mode-row input[type=radio] { margin: 0; cursor: pointer; }
+  .preview {
+    max-width: 100%; max-height: 400px; margin-top: 1rem;
+    border-radius: 0.375rem; box-shadow: 0 1px 3px rgba(0,0,0,.1);
+  }
+  .result { margin-top: 1.5rem; }
+  .card {
+    background: #fff; padding: 1rem 1.25rem;
+    border-radius: 0.5rem; box-shadow: 0 1px 3px rgba(0,0,0,.08);
+    margin-bottom: 1rem;
+  }
+  .card h2 { margin: 0 0 0.5rem; font-size: 1.05rem; }
+  .latlng { font-size: 1.4rem; font-weight: 600; color: #1e40af; font-family: ui-monospace, monospace; }
+  .where { color: #475569; font-size: 1rem; margin-top: 0.25rem; }
+  .badge {
+    display: inline-block; padding: 0.15rem 0.55rem; margin-left: 0.5rem;
+    border-radius: 999px; font-size: 0.78rem; font-weight: 600; vertical-align: middle;
+  }
+  .badge.fb { background: #fef3c7; color: #92400e; }
+  .badge.pn { background: #dcfce7; color: #166534; }
+  .badge.l12 { background: #dbeafe; color: #1e40af; }
+  .map-link { display: inline-block; margin-top: 0.5rem; color: #3b82f6; text-decoration: none; }
+  .map-link:hover { text-decoration: underline; }
+  .meta { color: #94a3b8; font-size: 0.82rem; margin-top: 0.4rem; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+  th, td { padding: 0.4rem 0.5rem; text-align: left; }
+  th { color: #64748b; font-weight: 500; border-bottom: 1px solid #e2e8f0; font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.03em; }
+  tr:not(:last-child) td { border-bottom: 1px solid #f1f5f9; }
+  td.num { font-family: ui-monospace, monospace; color: #475569; }
+  .lvl { color: #64748b; font-size: 0.85rem; margin-bottom: 0.25rem; }
+  .loading { color: #64748b; font-style: italic; }
+  .err { color: #dc2626; }
+  #map {
+    height: 380px; width: 100%; border-radius: 0.5rem;
+    box-shadow: 0 1px 3px rgba(0,0,0,.08); margin-top: 0.5rem;
+  }
+</style>
+</head>
+<body>
+<h1>geoai — geolocation inference</h1>
+<p class="sub">Drop an image. Equirectangular panos (2:1) are rendered to 4 crops as the model expects. Anything else is tiled 4&times; (degraded but works).</p>
+
+<div class="mode-row">
+  <span class="lab">Image type:</span>
+  <label><input type="radio" name="mode" value="auto" checked> Auto-detect</label>
+  <label><input type="radio" name="mode" value="panorama"> Panorama (equirectangular)</label>
+  <label><input type="radio" name="mode" value="single"> Single image</label>
+</div>
+
+<div class="drop-zone" id="dropZone">
+  <input type="file" id="fileInput" accept="image/*">
+  <p><strong>Drag and drop</strong>, click to choose, or <strong>paste</strong> (&#8984;/Ctrl-V) an image</p>
+</div>
+
+<img id="preview" class="preview" style="display:none">
+<div id="result" class="result"></div>
+
+<script>
+const dz = document.getElementById('dropZone');
+const fi = document.getElementById('fileInput');
+const preview = document.getElementById('preview');
+const result = document.getElementById('result');
+
+dz.addEventListener('click', () => fi.click());
+dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('dragover'); });
+dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
+dz.addEventListener('drop', e => {
+  e.preventDefault(); dz.classList.remove('dragover');
+  if (e.dataTransfer.files.length) handle(e.dataTransfer.files[0]);
+});
+fi.addEventListener('change', () => fi.files.length && handle(fi.files[0]));
+
+// Paste anywhere on the page: grab the first image item from the clipboard.
+document.addEventListener('paste', e => {
+  const items = (e.clipboardData || window.clipboardData)?.items || [];
+  for (const it of items) {
+    if (it.type && it.type.startsWith('image/')) {
+      const file = it.getAsFile();
+      if (file) {
+        e.preventDefault();
+        handle(file);
+        return;
+      }
+    }
+  }
+});
+
+async function handle(file) {
+  preview.src = URL.createObjectURL(file);
+  preview.style.display = 'block';
+  result.innerHTML = '<div class="card"><span class="loading">Analyzing&hellip;</span></div>';
+  const mode = document.querySelector('input[name=mode]:checked').value;
+  const fd = new FormData();
+  fd.append('file', file);
+  fd.append('mode', mode);
+  try {
+    const r = await fetch('/predict', { method: 'POST', body: fd });
+    if (!r.ok) throw new Error(await r.text());
+    render(await r.json());
+  } catch (e) {
+    result.innerHTML = '<div class="card err">Error: ' + e.message + '</div>';
+  }
+}
+
+function render(d) {
+  const lat = d.final_lat.toFixed(4), lng = d.final_lng.toFixed(4);
+  const country = (d.country_top && d.country_top.length)
+    ? d.country_top[0] + ' (' + (d.country_probs[0] * 100).toFixed(0) + '%)'
+    : '(unknown)';
+  let badge;
+  if (d.protonet_used) badge = '<span class="badge pn">ProtoNet match</span>';
+  else if (d.fallback_used) badge = '<span class="badge fb">L9 fallback</span>';
+  else badge = '<span class="badge l12">L12</span>';
+
+  let html = '<div class="card">';
+  html += '<h2>Prediction' + badge + '</h2>';
+  html += '<div class="latlng">' + lat + ', ' + lng + '</div>';
+  html += '<div class="where">country: ' + country + '</div>';
+  html += '<a class="map-link" href="https://www.google.com/maps/@' + lat + ',' + lng + ',8z" target="_blank">open in google maps &rarr;</a>';
+  html += '<div class="meta">input: ' + d.input_type;
+  if (d.protonet_info) {
+    html += ' &middot; match sim: ' + (d.protonet_info.top_similarity * 100).toFixed(0) + '%';
+  }
+  html += ' &middot; ' + d.seconds + 's</div>';
+  html += '<div id="map"></div>';
+  html += '</div>';
+
+  const lvlNames = {3: 'L3 (~1150 km)', 6: 'L6 (~144 km)', 9: 'L9 (~18 km)', 12: 'L12 (~2.3 km)'};
+  for (const lvl of [3, 6, 9, 12]) {
+    const cands = d.per_level[lvl];
+    if (!cands) continue;
+    html += '<div class="card">';
+    html += '<div class="lvl">' + lvlNames[lvl] + '</div>';
+    html += '<table><thead><tr><th>p</th><th>lat</th><th>lng</th></tr></thead><tbody>';
+    for (const c of cands) {
+      html += '<tr>';
+      html += '<td class="num">' + c.prob.toFixed(3) + '</td>';
+      html += '<td class="num">' + c.lat.toFixed(3) + '</td>';
+      html += '<td class="num">' + c.lng.toFixed(3) + '</td>';
+      html += '</tr>';
+    }
+    html += '</tbody></table></div>';
+  }
+  result.innerHTML = html;
+
+  const mapEl = document.getElementById('map');
+  if (mapEl) {
+    const m = L.map('map').setView([d.final_lat, d.final_lng], 7);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '&copy; OpenStreetMap contributors', maxZoom: 19,
+    }).addTo(m);
+    const redPin = L.divIcon({
+      className: 'red-pin',
+      html: '<svg width="28" height="40" viewBox="0 0 28 40" xmlns="http://www.w3.org/2000/svg">' +
+        '<path d="M14 0C6.3 0 0 6.3 0 14c0 10.5 14 26 14 26s14-15.5 14-26C28 6.3 21.7 0 14 0z" ' +
+        'fill="#dc2626" stroke="#7f1d1d" stroke-width="1"/>' +
+        '<circle cx="14" cy="14" r="5.5" fill="#fff"/></svg>',
+      iconSize: [28, 40], iconAnchor: [14, 40], popupAnchor: [0, -36],
+    });
+    L.marker([d.final_lat, d.final_lng], { icon: redPin })
+      .addTo(m)
+      .bindPopup(lat + ', ' + lng);
+  }
+}
+</script>
+</body>
+</html>

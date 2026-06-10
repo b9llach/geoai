@@ -1,0 +1,13 @@
+torch>=2.2
+torchvision
+transformers>=4.47
+safetensors
+fastapi
+uvicorn[standard]
+python-multipart
+pillow
+numpy
+pandas
+pyarrow
+py360convert
+s2sphere
