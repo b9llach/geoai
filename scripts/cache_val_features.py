@@ -49,8 +49,9 @@ def main(
     tta: bool = typer.Option(True, "--tta/--no-tta"),
     out: Path = typer.Option(Path("/data/geolocation/ops/val_features.npz")),
     seed: int = typer.Option(17),
+    device: str = typer.Option("cpu", help="cuda:1 when a card is free — ~50x faster"),
 ) -> None:
-    dev = torch.device("cpu")
+    dev = torch.device(device)
     con = sqlite3.connect("/data/geolocation/processed/metadata.db")
     rows = con.execute(
         "SELECT pano_id,lat,lng,country_code FROM panos WHERE split=?", (split,)
@@ -70,14 +71,15 @@ def main(
         pix = crops(pid)
         if pix is None:
             continue
-        with torch.no_grad(), torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        pix = pix.to(dev)
+        with torch.no_grad(), torch.autocast(device_type=dev.type, dtype=torch.bfloat16):
             if tta:
                 ve = model.encode_views_unconcat(pix.unsqueeze(0))
                 f = torch.stack([model.project_pooled(ve, shift=s)
                                  for s in range(ve.shape[1])], 0).mean(0)
             else:
                 f = model.encode_pooled(pix.unsqueeze(0))
-        feats.append(f.squeeze(0).float().numpy())
+        feats.append(f.squeeze(0).float().cpu().numpy())
         lats.append(la); lngs.append(ln); ids.append(pid); ccs.append(cc or "")
         k = len(feats)
         if k % 100 == 0:
