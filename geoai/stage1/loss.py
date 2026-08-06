@@ -140,3 +140,54 @@ def country_loss(
     if not mask.any():
         return country_logits.sum() * 0.0
     return F.cross_entropy(country_logits[mask], country_idx[mask])
+
+
+# ---------------------------------------------------------------------------
+# Geometry-derived sigmas (see scripts/sigma_analysis.py)
+#
+# Measured against the real cells_v3 layout, every level's sigma is 5-10x wider
+# than that level's own cell spacing, so the soft target is smeared across far
+# more cells than the level can resolve:
+#
+#   level  spacing   sigma  sigma/spacing  perplexity  P(true cell)  contrast@25km
+#      6    101.8 km   500       4.9          109.9        0.020       -
+#      9     12.9 km   100       7.8          363.5        0.007       1.03
+#     12      1.9 km    20      10.5          223.3        0.011       1.04 (@5km)
+#
+# At L9 the correct cell receives 0.7% of the target mass and a cell 25 km wrong
+# receives 97% of what the correct one does. That is the 5-100 km blindness,
+# measured rather than argued.
+#
+# SIGMA_RATIO ~ 0.8 puts perplexity in the 3-6 range: still smooth enough to
+# train stably, narrow enough that being one cell out actually costs something.
+SIGMA_RATIO = 0.8
+CELL_SPACING_KM: Mapping[int, float] = {3: 1150.0, 6: 101.8, 9: 12.9, 12: 1.9}
+GEOMETRIC_SIGMAS_KM: Mapping[int, float] = {
+    lvl: round(sp * SIGMA_RATIO, 1) for lvl, sp in CELL_SPACING_KM.items()
+}
+
+
+def annealed_sigmas(
+    progress: float,
+    start: Mapping[int, float] = DEFAULT_SIGMAS_KM,
+    end: Mapping[int, float] = GEOMETRIC_SIGMAS_KM,
+) -> dict[int, float]:
+    """Interpolate sigma per level from `start` to `end` over training.
+
+    Jumping straight to the narrow values makes the target near-one-hot from
+    step 0, which is the instability the smoothing was introduced to avoid.
+    Annealing keeps the early broad gradient that gets the model into the right
+    region, then tightens so the last 5-100 km is actually worth learning.
+    Geometric interpolation, since sigma spans two orders of magnitude.
+
+        sigmas = annealed_sigmas(step / total_steps)
+
+    NOT yet validated end-to-end: needs a training run to confirm it beats the
+    flat schedule. The analysis only shows the current values cannot express
+    the distinctions we need.
+    """
+    p = min(1.0, max(0.0, progress))
+    return {
+        lvl: float(math.exp(math.log(start[lvl]) * (1 - p) + math.log(end[lvl]) * p))
+        for lvl in start
+    }
