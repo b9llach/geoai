@@ -17,6 +17,11 @@ RTX 4090 workstation.
 > pano. Brighter red = the model relied on that region more. Rural scenes lean on
 > the roadway, vegetation, and horizon rather than any single landmark.*
 
+![Training corpus: 3.8M Street View panoramas, coloured by capture year](pano_density_map.png)
+
+> *The training corpus — 3.80M panoramas, coloured by capture year; teal = no date
+> recorded. Regenerate with `scripts/render_density_map.py`.*
+
 ## Results
 
 Deployed model (`stage1_v3_long/epoch_04` + ProtoNet-select, $K{=}500$), evaluated
@@ -49,6 +54,50 @@ It also *simplified* the system: every candidate-masking "cascade mode" hurt onc
 the selector was active, so Stage 1 is a single path (raw logits → select). The
 full study, including the per-country breakdown, is in
 [`paper/geoai_paper.md`](paper/geoai_paper.md).
+
+## The second finding: the loss couldn't express 5–100 km
+
+The remaining error lives between 5 and 100 km, and five separate post-hoc fixes
+failed to touch it — a learned reranker (25.3 → 41.3 km on a genuinely held-out
+split), geometric verification (+6 points / 5000), metric reshaping (spread 4.5×
+wider, retrieval *worse*), aerial fusion, and offset regression on frozen
+features. All five tried to recover information downstream of the encoder.
+
+Measuring the loss itself explained why. `scripts/sigma_analysis.py` evaluates the
+haversine-smoothed soft target against the real cell layout:
+
+| level | cell spacing | σ | ratio | cells sharing target | P(true cell) | contrast @25 km |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 6 | 101.8 km | 500 | 4.9× | 110 | 0.020 | — |
+| 9 | 12.9 km | 100 | 7.8× | **364** | **0.007** | **1.03** |
+| 12 | 1.9 km | 20 | 10.5× | 223 | 0.011 | 1.04 @5 km |
+
+At L9 the correct cell receives **0.7%** of the target mass, and a cell 25 km
+wrong receives **97%** of what the correct one does. The information was never
+absent from the images — the objective simply never asked for it.
+
+A 5-arm controlled A/B (110k subset, identical warm start, seed 42) confirms it:
+
+| arm | median | L9 top-1 | L6 top-1 |
+| --- | :---: | :---: | :---: |
+| baseline (σ = 100/20) | 42.0 km | 3.7% | 0.230 |
+| **σ = 10.3/1.5** | **26.6 km** | **25.6%** | 0.156 |
+| σ + offset head | 26.9 km | 25.8% | 0.160 |
+| σ + L6 σ = 81.4 *(ep1)* | 30.1 km | 22.7% | **0.516** |
+
+**−37% median and 6.9× fine-cell accuracy from changing two numbers.** The
+baseline moved only 43.3 → 42.0 km across a full extra epoch — stuck, not slow.
+The offset head adds nothing once σ is fixed, so it stays off; fixing L6's σ too
+recovers coarse accuracy at no cost. Absolute values here are *not* comparable to
+the deployed 24.9 km — a 110k-subset fine-tune with a fresh optimizer perturbs a
+converged model, which is why the baseline arm scores worse than production. Only
+the between-arm comparison is meaningful.
+
+Ceiling: perfect L9 classification is 5.96 km. L12 would go finer, but 64.6% of
+its cells hold a single pano, and `scripts/project_l12_coverage.py` shows the
+in-flight scrape moves coverage only 20% → 24.9% — new panos open new cells
+faster than they fill existing ones. Getting below ~6 km needs regression, not a
+finer grid.
 
 ## Architecture (Stage 1)
 
@@ -131,6 +180,29 @@ upgrades train without a GPU or any re-encoding:
 Optional web reverse-image-search refinement lives in
 `geoai/stage2/websearch.py`; it stays disabled unless a provider key is set.
 
+## Loss diagnostics
+
+```bash
+# What can the smoothing kernel actually distinguish? Prints, per level, the
+# effective number of cells sharing the target and the contrast between the
+# correct cell and one N km away. Contrast 1.0 = the loss cannot tell them apart.
+.venv/bin/python scripts/sigma_analysis.py --level 9
+
+# Will more scraping make L12 usable? (Answer: no — see above.)
+.venv/bin/python scripts/project_l12_coverage.py
+
+# Can the features locate a pano WITHIN its L9 cell? --split-by cell holds out
+# whole cells; a pano-level split leaks, since our split has no spatial
+# separation (median 805 m to the nearest train pano).
+.venv/bin/python scripts/test_offset_head.py --split-by cell
+```
+
+`scripts/sigma_harness.py` trains only the heads on cached frozen features. It
+answers *decoding* questions cheaply, but **cannot** rank σ schedules — σ works by
+shaping what the backbone encodes, and freezing the backbone removes that
+mechanism. It scored three schedules at 122.6 / 127.0 / 122.6 km that a real run
+separates by 37%.
+
 ## Setup
 
 Python 3.11 is required (Unsloth's Gemma 4 MoE support, for Stage 2).
@@ -161,7 +233,8 @@ A `run.py` wrapper covers the same commands without the venv path
 # Train Stage 1 (dual-GPU)
 .venv/bin/accelerate launch --num_processes 2 .venv/bin/geoai-train-stage1 \
   --cells-parquet .../cells_v3.parquet --country-loss-weight 0.3 \
-  --border-lambda 0.5 --compile
+  --border-lambda 0.5 --compile \
+  --sigma-l6 81.4 --sigma-l9 10.3 --sigma-l12 1.5   # geometry-derived; see above
 
 # Build the ProtoNet L9 index (supports --shard/--num-shards for dual-GPU)
 .venv/bin/python scripts/build_protonet_index.py \
