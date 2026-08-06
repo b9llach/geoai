@@ -46,6 +46,7 @@ from geoai.stage1.country_vocab import CountryVocab
 from geoai.stage1.dataset import PanoDataset, collate
 from geoai.stage1.eval import aggregate_metrics, evaluate_batch
 from geoai.stage1.loss import DEFAULT_SIGMAS_KM, country_loss, hierarchical_loss
+from geoai.stage1.offset import offset_loss
 from geoai.stage1.model import DEFAULT_BACKBONE, HierarchicalGeocellClassifier
 
 log = logging.getLogger(__name__)
@@ -94,14 +95,19 @@ class TrainConfig:
     country_loss_weight: float = 0.3
     border_lambda: float = 0.0   # 0 = disabled (V1). Try 0.5 for V2 ablation.
     hardneg_weights_path: Optional[Path] = None  # JSON of per-country sampling weights
+    use_offset: bool = False        # continuous within-L9-cell offset regression
+    offset_loss_weight: float = 0.1
     cells_parquet: Optional[Path] = None         # override PROCESSED_DIR/cells.parquet
     # Haversine-smoothing sigma (km) for the FINE levels. Defaults = the
     # original {9:100, 12:20}, which are 5.5×/8.7× the cell side — so broad
     # that "correct" means a ~100 km blob, not the cell (oracle showed cells
     # are fine; the model just never learns to nail them). Tighten (e.g.
     # 9:30, 12:5) to force fine-cell discrimination — the V4 precision ablation.
+    sigma_l3: float = 2000.0
+    sigma_l6: float = 500.0
     sigma_l9: float = 100.0
     sigma_l12: float = 20.0
+    coarse_weight: float = 1.0   # loss weight on L3/L6 (fine levels stay at 1.0)
 
     def min_count_dict(self) -> dict[int, int]:
         return {3: self.min_count_l3, 6: self.min_count_l6,
@@ -110,7 +116,15 @@ class TrainConfig:
     def sigmas_dict(self) -> dict[int, float]:
         """Per-level smoothing sigmas. L3/L6 stay at the originals; L9/L12 are
         tunable for the precision ablation."""
-        return {3: 2000.0, 6: 500.0, 9: self.sigma_l9, 12: self.sigma_l12}
+        return {3: self.sigma_l3, 6: self.sigma_l6, 9: self.sigma_l9, 12: self.sigma_l12}
+
+    def level_weights_dict(self) -> dict[int, float]:
+        """Sharper fine sigmas make L9/L12 a harder task, so their CE stays large
+        and — with equal weights — can crowd out L3/L6. The 3-arm A/B showed
+        exactly that: L6 top-1 fell 0.230 -> 0.157 while the median improved 37%.
+        Raising `coarse_weight` tests whether the coarse levels can be held
+        without giving back the fine gains."""
+        return {3: self.coarse_weight, 6: self.coarse_weight, 9: 1.0, 12: 1.0}
 
 
 # Optional training-progress notifications. Set GEOAI_DISCORD_WEBHOOK to a
@@ -457,9 +471,22 @@ def main(
         help="Path to cells.parquet for the cell vocab. Defaults to PROCESSED_DIR/cells.parquet. "
              "Use a V2 path (e.g. cells_v2.parquet) to keep V1 vocab intact for serve/inference.",
     ),
+    sigma_l3: float = typer.Option(2000.0, help="Smoothing sigma (km) at L3."),
+    sigma_l6: float = typer.Option(500.0, help="Smoothing sigma (km) at L6. Geometry-derived = 81.4."),
+    coarse_weight: float = typer.Option(
+        1.0, help="Loss weight on L3/L6. >1 protects coarse accuracy when fine sigmas sharpen.",
+    ),
     sigma_l9: float = typer.Option(
         100.0, help="Haversine-smoothing sigma (km) at L9. Default 100 is ~5.5× the "
                     "18km cell (over-smooth → vague). Try 30 to force fine-cell precision."
+    ),
+    use_offset: bool = typer.Option(
+        False, "--use-offset/--no-use-offset",
+        help="Add the within-L9-cell offset regression head. Zero-init output, so "
+             "an untrained head reproduces centroid behaviour exactly.",
+    ),
+    offset_loss_weight: float = typer.Option(
+        0.1, help="Weight on the offset Huber term (km scale) vs the classification CE.",
     ),
     sigma_l12: float = typer.Option(
         20.0, help="Haversine-smoothing sigma (km) at L12. Default 20 is ~8.7× the "
@@ -479,6 +506,8 @@ def main(
         freeze_bottom_layers=freeze_bottom_layers,
         gradient_checkpointing=gradient_checkpointing,
         cells_parquet=cells_parquet, sigma_l9=sigma_l9, sigma_l12=sigma_l12,
+        sigma_l3=sigma_l3, sigma_l6=sigma_l6, coarse_weight=coarse_weight,
+        use_offset=use_offset, offset_loss_weight=offset_loss_weight,
     )
     if resume_from is not None and init_from is not None:
         raise typer.BadParameter("--resume-from and --init-from are mutually exclusive")
@@ -561,6 +590,7 @@ def main(
     model = HierarchicalGeocellClassifier(
         cells=cells, backbone_name=cfg.backbone,
         num_countries=countries.size if countries is not None else 0,
+        use_offset=cfg.use_offset,
         freeze_bottom_layers=cfg.freeze_bottom_layers,
         gradient_checkpointing=cfg.gradient_checkpointing,
     )
@@ -643,15 +673,23 @@ def main(
                     batch["pixel_values"],
                     teacher_forcing=batch["cell_indices"],
                     return_country=use_country,
+                    return_features=cfg.use_offset,
                 )
-                if use_country:
+                feats = None
+                if use_country and cfg.use_offset:
+                    logits, country_logits, feats = out
+                elif use_country:
                     logits, country_logits = out
+                elif cfg.use_offset:
+                    logits, feats = out
+                    country_logits = None
                 else:
                     logits, country_logits = out, None
 
                 loss_h, per_lvl = hierarchical_loss(
                     logits, batch["latlng"], batch["cell_indices"], centroids,
                     sigmas_km=cfg.sigmas_dict(),
+                    level_weights=cfg.level_weights_dict(),
                     country_idx=batch["country_idx"] if use_country else None,
                     cell_to_country=cell_to_country,
                     border_lambda=cfg.border_lambda,
@@ -662,6 +700,18 @@ def main(
                 else:
                     loss_c = None
                     loss = loss_h
+
+                loss_o = None
+                if cfg.use_offset and feats is not None:
+                    # Regress against the TRUE L9 cell's centroid; rows pruned at
+                    # L9 carry no meaningful target and are masked out.
+                    i9 = batch["cell_indices"][9]
+                    valid = i9 >= 0
+                    base = accelerator.unwrap_model(model)
+                    pred_off = base.offset_forward(feats, i9)
+                    cell_ll = centroids[9][i9.clamp(min=0)]
+                    loss_o = offset_loss(pred_off, batch["latlng"], cell_ll, valid=valid)
+                    loss = loss + cfg.offset_loss_weight * loss_o
 
                 accelerator.backward(loss)
                 if accelerator.sync_gradients:
