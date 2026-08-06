@@ -327,6 +327,23 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Optional extension point. Set GEOAI_PLUGIN_MODULE to an importable module
+# exposing `register(app)`; it can add routes to this same server. Intended for
+# things that do not belong in the core model — e.g. a high-precision LOCAL
+# retrieval index over one densely-covered area, which is a different problem
+# from planet-scale geolocation and wants a different embedding entirely.
+# Absent or broken plugins are logged and ignored: the core serve must not fail
+# because an optional add-on did.
+_plugin = os.environ.get("GEOAI_PLUGIN_MODULE", "")
+if _plugin:
+    try:
+        import importlib
+        _mod = importlib.import_module(_plugin)
+        _mod.register(app)
+        log.info(f"loaded serve plugin: {_plugin}")
+    except Exception as e:
+        log.warning(f"serve plugin {_plugin!r} failed to load: {e!r}")
+
 
 def _process_image(image_bytes: bytes, mode: str) -> tuple[torch.Tensor, str]:
     """Bytes + mode → (4, 3, 384, 384) tensor + a label describing the path taken.
