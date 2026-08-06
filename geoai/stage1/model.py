@@ -38,6 +38,7 @@ import torch.nn as nn
 from transformers import AutoModel
 
 from geoai.stage1.cells import PRUNED_LABEL, CellVocab
+from geoai.stage1.offset import OffsetHead
 
 DEFAULT_BACKBONE = "google/siglip2-so400m-patch14-384"
 PROJ_DIM = 1024
@@ -54,6 +55,7 @@ class HierarchicalGeocellClassifier(nn.Module):
         freeze_backbone: bool = False,
         gradient_checkpointing: bool = True,
         num_countries: int = 0,
+        use_offset: bool = False,
         freeze_bottom_layers: int = 0,
     ):
         super().__init__()
@@ -128,6 +130,27 @@ class HierarchicalGeocellClassifier(nn.Module):
             self.country_head = nn.Linear(proj_dim, num_countries)
         else:
             self.country_head = None
+
+        # Continuous (north, east) km offset inside the predicted L9 cell.
+        # Classification cannot go below the L9 oracle (5.96 km): L12 holds one
+        # pano in 64.6% of its cells, so it addresses <20% of the world and no
+        # threshold or amount of scraping fixes that. Regression has no
+        # vocabulary to prune, so density stops mattering.
+        #
+        # Output layer is zero-init, so an untrained head predicts exactly the
+        # centroid — i.e. adding this reproduces current behaviour bit-for-bit
+        # and can only improve from there.
+        self.offset_head = OffsetHead(proj_dim=proj_dim, cond_dim=cond_dim) if use_offset else None
+
+    def offset_forward(
+        self, feat: torch.Tensor, l9_idx: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """[B,2] offset in km, conditioned on features + the L9 cell embedding."""
+        if self.offset_head is None:
+            return None
+        i = self.levels.index(9)
+        emb = self.cell_embeds[i](l9_idx.clamp(min=0))
+        return self.offset_head(feat, emb)
 
     def encode_views_unconcat(self, pixel_values: torch.Tensor) -> torch.Tensor:
         """[B, V, 3, H, W] → [B, V, backbone_dim] per-view embeddings.
