@@ -11,16 +11,24 @@ import aiohttp
 import numpy as np
 from PIL import Image
 
-json_directory = r'/data/geolocation/panos_supplement/json'
-output_directory = r'/data/geolocation/panos_supplement/images'
+# Overridable so a self-contained collection (e.g. a single campus for a local
+# retrieval index) can be scraped WITHOUT mixing into the training corpus —
+# thousands of panos inside a couple of km2 would badly skew cell density.
+json_directory = os.environ.get('GEOAI_SCRAPE_JSON_DIR',
+                                r'/data/geolocation/panos_supplement/json')
+output_directory = os.environ.get('GEOAI_SCRAPE_OUT_DIR',
+                                  r'/data/geolocation/panos_supplement/images')
 requested_ids_file = os.path.join(output_directory, 'requested_ids.json')
 log_file = os.path.join(output_directory, 'panorama_log.csv')
-request_limit = 300_000
+# Safety stop for a single pass. The default suits a normal top-up; a bulk
+# backfill (the 1.04M-pano Europe density scrape) has to raise it or the pass
+# ends early and needs babysitting to restart.
+request_limit = int(os.environ.get('GEOAI_SCRAPE_LIMIT', 300_000))
 # Number of panos fetched concurrently. Each pano already fans out ~32 tile
 # requests, so keep this modest — 5-6 panos in flight is a ~5x throughput win
 # over the old one-at-a-time loop while staying well under Google's (lax) rate
 # limits. Raise only if the tile-failure rate stays clean.
-concurrency = 6
+concurrency = int(os.environ.get('GEOAI_SCRAPE_CONCURRENCY', 6))
 tile_url = (
     "https://streetviewpixels-pa.googleapis.com/v1/tile"
     "?cb_client=maps_sv.tactile&panoid={pano_id}&x={x}&y={y}&zoom={zoom}&nbt=1&fover=2"
@@ -215,9 +223,16 @@ async def main():
 
 
 if __name__ == "__main__":
+    # The retry loop must BREAK on clean completion. Without it, main() returns
+    # after the last pano, the loop calls it again, it re-scans every locs*.json,
+    # finds nothing to do, prints "Completed..." and repeats — a hot spin that
+    # never exits (observed: 79,038 repeats after one campus scrape, and the
+    # process still burning CPU long after the work was done).
+    # `except Exception` rather than a bare except so Ctrl-C still works.
     while True:
         try:
             asyncio.run(main())
-        except:
-            print("Waiting 10 seconds [error]")
+            break
+        except Exception as e:
+            print(f"Waiting 10 seconds [error: {e!r}]")
             time.sleep(10)
