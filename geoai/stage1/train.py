@@ -30,9 +30,11 @@ from typing import Optional
 # per GPU as "reserved but unallocated."
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
+import pandas as _pd
 import torch
 import typer
 from accelerate import Accelerator
+from accelerate.utils import gather_object
 from torch.optim import AdamW
 from torch.utils.data import DataLoader, WeightedRandomSampler
 from tqdm.auto import tqdm
@@ -571,6 +573,36 @@ def main(
         val_ds.rows = val_ds.rows[:val_subset]
     log.info(f"train={len(train_ds):,}  val={len(val_ds):,}")
 
+    # The cell vocabulary is a SNAPSHOT of the catalog taken by cell_stats. If the
+    # catalog has grown since (a new scrape ingested, cell_stats not re-run), the
+    # new panos land in cells that don't exist in the vocab and are silently
+    # PRUNED at the fine levels — the run consumes the data and cannot learn from
+    # it. That is invisible without this check, so state it up front, every run.
+    _basis = int(_pd.read_parquet(cells_path).query("level == 3")["count"].sum())
+    # Compare against the CATALOG, not len(train_ds) — otherwise --train-subset
+    # runs report a nonsense drift against their own sample size.
+    import sqlite3 as _sq
+    with _sq.connect(METADATA_DB) as _c:
+        _catalog_train = _c.execute(
+            "SELECT COUNT(*) FROM panos WHERE split='train'").fetchone()[0]
+    _drift = _catalog_train - _basis
+    _prune = {
+        lvl: sum(1 for r in train_ds.rows if cells.index(lvl, r[f"s2_l{lvl}"]) < 0)
+             / max(len(train_ds), 1)
+        for lvl in cells.levels
+    }
+    log.info(
+        f"cell vocab basis={_basis:,} panos vs catalog train={_catalog_train:,} "
+        f"(drift {_drift:+,}) | PRUNED rate "
+        + " ".join(f"L{lvl}={_prune[lvl]*100:.2f}%" for lvl in cells.levels)
+    )
+    if _drift > 0.02 * max(_basis, 1):
+        log.warning(
+            f"cell vocab is {_drift:,} panos behind the catalog "
+            f"({_drift / max(_basis,1) * 100:.1f}%) — re-run geoai-cell-stats "
+            f"or those panos train with pruned fine-level labels."
+        )
+
     sampler = None
     if cfg.hardneg_weights_path is not None:
         sampler = _build_hardneg_sampler(train_ds, cfg.hardneg_weights_path, seed=cfg.seed)
@@ -765,10 +797,34 @@ def main(
                     country_logits=val_country_logits,
                     country_idx=batch["country_idx"] if use_country else None,
                 ))
+        # Each process only ever saw its own shard of the val loader. Aggregating
+        # rank 0's `per_batch` alone would report a half-sample estimate on 2 GPUs
+        # — and one not comparable with the single-GPU A/B arms, whose numbers the
+        # multi-day run is measured against. Gather every rank's batch dicts first.
+        if accelerator.num_processes > 1:
+            gathered: list[list[dict]] = gather_object([per_batch])
+            per_batch = [b for shard in gathered for b in shard]
+
         if accelerator.is_main_process:
             val_metrics = aggregate_metrics(per_batch, cells.levels)
             payload = {f"val/{k}": v for k, v in val_metrics.items()}
             accelerator.log(payload, step=global_step)
+            # W&B must not be the only copy: the A/B workflow exports
+            # WANDB_MODE=disabled, and one leaked env var would discard the
+            # entire val history of a multi-day run with no error at all.
+            try:
+                _hist = Path(cfg.out_dir) / "metrics.jsonl"
+                _hist.parent.mkdir(parents=True, exist_ok=True)
+                with open(_hist, "a") as _f:
+                    _f.write(json.dumps({
+                        "epoch": epoch, "global_step": global_step,
+                        "sigmas": cfg.sigmas_dict(),
+                        "level_weights": cfg.level_weights_dict(),
+                        "n_train": len(train_ds), "n_val": len(val_ds),
+                        **val_metrics,
+                    }, default=float) + "\n")
+            except Exception as _e:      # never let bookkeeping kill a run
+                log.warning(f"metrics.jsonl append failed: {_e!r}")
             country_str = (
                 f" country_top1={val_metrics.get('country_top1_acc', 0):.3f}"
                 if "country_top1_acc" in val_metrics else ""

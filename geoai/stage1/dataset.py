@@ -15,6 +15,7 @@ Image normalization is SigLIP2's mean/std = 0.5/0.5, NOT ImageNet's.
 """
 from __future__ import annotations
 
+import logging
 import random
 import sqlite3
 from pathlib import Path
@@ -23,6 +24,8 @@ import torch
 from PIL import Image
 from torch.utils.data import Dataset
 from torchvision import transforms
+
+log = logging.getLogger(__name__)
 
 from geoai.config import CROP_HEADINGS_DEG, CROP_SIZE, METADATA_DB
 from geoai.stage1.cells import PRUNED_LABEL, CellVocab
@@ -34,6 +37,9 @@ SIGLIP_STD = (0.5, 0.5, 0.5)
 
 class PanoDataset(Dataset):
     """One row per training pano. Constructed from SQLite catalog."""
+    # Process-local count of unreadable crops, so a skip can never be silent.
+    _n_corrupt = 0
+
 
     def __init__(
         self,
@@ -65,10 +71,15 @@ class PanoDataset(Dataset):
               AND p.equirect_path IS NOT NULL
               AND (SELECT COUNT(*) FROM crops c WHERE c.pano_id = p.pano_id) = 4
         """
+        # ORDER BY is load-bearing, not cosmetic: `--train-subset N` slices this
+        # result, and without an explicit order SQLite returns rows in physical
+        # (scrape/insert) order — so ingesting new panos silently changes WHICH
+        # panos an A/B arm trains on, breaking comparability with archived arms.
         params: list = [split]
         if country_filter:
             q += " AND p.country_code = ?"
             params.append(country_filter)
+        q += " ORDER BY p.pano_id"
         self.rows = list(conn.execute(q, params))
         conn.close()
 
@@ -102,11 +113,24 @@ class PanoDataset(Dataset):
             headings = headings[shift:] + headings[:shift]
 
         views: list[torch.Tensor] = []
-        for h in headings:
-            img = Image.open(self._crop_path(pano_id, h)).convert("RGB")
-            if self._color_jitter is not None:
-                img = self._color_jitter(img)
-            views.append(self._tx(img))
+        try:
+            for h in headings:
+                img = Image.open(self._crop_path(pano_id, h)).convert("RGB")
+                if self._color_jitter is not None:
+                    img = self._color_jitter(img)
+                views.append(self._tx(img))
+        except Exception as e:
+            # A single truncated/corrupt crop JPEG used to kill the whole run —
+            # unacceptable on a multi-day job, where it can land on hour 40. Skip
+            # to the next index instead, and count it loudly so a systematic
+            # corruption can never masquerade as a slightly smaller dataset.
+            PanoDataset._n_corrupt += 1
+            if PanoDataset._n_corrupt <= 20 or PanoDataset._n_corrupt % 500 == 0:
+                log.warning(
+                    f"unreadable crop for {pano_id} ({e!r}); skipping "
+                    f"[{PanoDataset._n_corrupt} so far this process]"
+                )
+            return self[(idx + 1) % len(self)]
         pixel_values = torch.stack(views, dim=0)  # [4, 3, H, W]
 
         cell_indices = {
