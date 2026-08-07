@@ -60,11 +60,19 @@ def _render_one(args: tuple[str, str]) -> tuple[str, str | None]:
     """Worker: render 4 crops for one pano. Returns (pano_id, error|None)."""
     pano_id, equirect_path = args
     try:
-        if _pano_already_done(pano_id):
-            return pano_id, None
         out_dir = _shard_dir(pano_id)
         out_dir.mkdir(parents=True, exist_ok=True)
-        paths = equirect_to_perspective_crops(Path(equirect_path), out_dir, pano_id)
+
+        # `_iter_pending` selects panos with no crops ROWS; this checked for
+        # crop FILES and returned without inserting. A pano whose JPEGs survived
+        # a crash but whose rows did not was therefore reported "done" forever
+        # while staying invisible to training (the dataset requires 4 rows).
+        # Files present is now a reason to skip the *render*, never the insert.
+        if _pano_already_done(pano_id):
+            paths = _expected_crop_paths(pano_id)
+        else:
+            paths = equirect_to_perspective_crops(Path(equirect_path), out_dir, pano_id)
+
         assert _WORKER_CONN is not None
         rows = [
             (pano_id, h, str(p))
@@ -136,7 +144,12 @@ def main(
     n_done = n_err = 0
 
     ctx = mp.get_context("spawn")  # avoids fork-safety issues with PIL/rasterio/etc
-    with ctx.Pool(workers, initializer=_worker_init, initargs=(str(db_path),)) as pool:
+    # maxtasksperchild recycles workers periodically: a worker killed abruptly
+    # (OOM, segv on a malformed JPEG) takes its in-flight chunk with it and can
+    # leave imap_unordered waiting forever near the end of a multi-hour run.
+    # Recycling bounds the leak and keeps PIL's allocator from drifting.
+    with ctx.Pool(workers, initializer=_worker_init, initargs=(str(db_path),),
+                  maxtasksperchild=2_000) as pool:
         bar = tqdm(
             pool.imap_unordered(_render_one, pending, chunksize=chunksize),
             total=len(pending), unit="pano",

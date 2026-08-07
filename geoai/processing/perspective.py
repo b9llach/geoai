@@ -76,8 +76,19 @@ def equirect_to_perspective_crops(
     pitch_deg: float = 0.0,
     quality: int = 92,
 ) -> list[Path]:
-    """Render perspective JPEGs and return their paths."""
+    """Render perspective JPEGs and return their paths.
+
+    Raises on a source panorama that cannot produce meaningful crops (empty,
+    degenerate, or near-uniform). Silent garbage is the expensive failure here:
+    a black or single-colour render is a perfectly valid JPEG, so it flows all
+    the way into training as a real sample. 373 zero-byte source panos sat
+    undetected for two years, and the tile-wrap projection error for two more.
+    """
     img = sphere_view(np.asarray(Image.open(equirect_path).convert("RGB")))
+    if img.ndim != 3 or min(img.shape[:2]) < 64:
+        raise ValueError(f"degenerate equirect {img.shape} for {pano_id}")
+    if float(img[::16].std()) < 1.0:          # ~uniform: black/white/one colour
+        raise ValueError(f"near-uniform equirect (std<1) for {pano_id}")
     out_paths: list[Path] = []
     for heading in headings:
         crop = py360convert.e2p(
