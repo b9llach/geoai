@@ -15,6 +15,56 @@ from PIL import Image
 from geoai.config import CROP_FOV_DEG, CROP_HEADINGS_DEG, CROP_SIZE
 
 
+def sphere_view(img: np.ndarray, *, tol: float = 4.0, max_slack: int = 16) -> np.ndarray:
+    """Return the true 2:1 equirectangular sphere from a stored panorama array.
+
+    Old-generation Street View panos do not tile-align: the sphere is e.g.
+    3328x1664, but Google serves it padded out to whole 512px tiles, and the
+    padding is a WRAPPED COPY of the leftmost columns rather than black. The
+    scraper's `crop_black_bars` therefore cannot remove it, and ~33% of the
+    corpus is stored as 3584/3585x1665 with 256 duplicate columns on the right.
+
+    `py360convert.e2p` maps the full array width onto 360 degrees, so those
+    panos were being rendered as if 385 degrees of azimuth fit in a circle:
+    per-view yaw errors of 7.5-24.4 degrees, 7.7% horizontal stretch, and view
+    spacings of ~97/69/97/97 instead of 90/90/90/90 (the heading-180 crop ends
+    up containing part of the scene already shown at heading 0).
+
+    Detection is by construction rather than by magic number: a true sphere is
+    exactly 2:1, so for each plausible height we check whether the overhanging
+    columns are a copy of the leading ones. Correct 2:1 panos return unchanged.
+    """
+    h, w = img.shape[:2]
+    if w == 2 * h:
+        return img                     # already a clean sphere — the common case
+
+    rows = img[::8]                    # subsample rows; wrap is exact, so this is ample
+    best: tuple[float, int] | None = None
+    for true_h in range(h, max(0, h - max_slack), -1):
+        true_w = 2 * true_h
+        k = w - true_w                 # overhang width
+        if k <= 0 or k > w // 2:
+            continue
+        diff = float(np.abs(rows[:, true_w:].astype(np.int16)
+                            - rows[:, :k].astype(np.int16)).mean())
+        if diff <= tol and (best is None or diff < best[0]):
+            best = (diff, true_h)
+
+    if best is not None:
+        true_h = best[1]
+        return img[:true_h, :2 * true_h]
+
+    # No wrap signature. Still enforce 2:1 so e2p's azimuth mapping is correct;
+    # centre-crop the long axis rather than stretching.
+    if w > 2 * h:
+        off = (w - 2 * h) // 2
+        return img[:, off:off + 2 * h]
+    true_w = w
+    true_h = w // 2
+    off = (h - true_h) // 2
+    return img[off:off + true_h, :true_w]
+
+
 def equirect_to_perspective_crops(
     equirect_path: Path,
     out_dir: Path,
@@ -27,7 +77,7 @@ def equirect_to_perspective_crops(
     quality: int = 92,
 ) -> list[Path]:
     """Render perspective JPEGs and return their paths."""
-    img = np.asarray(Image.open(equirect_path).convert("RGB"))
+    img = sphere_view(np.asarray(Image.open(equirect_path).convert("RGB")))
     out_paths: list[Path] = []
     for heading in headings:
         crop = py360convert.e2p(
@@ -67,7 +117,7 @@ def equirect_to_panorama_strip(
     better text detection from individual square crops than from one
     4:1 strip.
     """
-    arr = np.asarray(equirect_image.convert("RGB"))
+    arr = sphere_view(np.asarray(equirect_image.convert("RGB")))
     views = []
     for heading in headings:
         crop = py360convert.e2p(
@@ -110,7 +160,7 @@ def equirect_to_perspective_tiles(
     OCR latency vs the strip but typically catches ~20-40% more text on
     sign-heavy panos.
     """
-    arr = np.asarray(equirect_image.convert("RGB"))
+    arr = sphere_view(np.asarray(equirect_image.convert("RGB")))
     tiles: list[Image.Image] = []
     for heading in headings:
         crop = py360convert.e2p(
