@@ -95,7 +95,12 @@ PROTONET_SELECT_TOPK = int(os.environ.get("GEOAI_PROTONET_SELECT_TOPK", "500"))
 PROTONET_K = int(os.environ.get("GEOAI_PROTONET_K", "2"))
 PROTONET_TEMPERATURE = float(os.environ.get("GEOAI_PROTONET_TEMPERATURE", "0.02"))
 # Pool candidate cells with their 8 S2 neighbors during selection (border fix).
-PROTONET_NEIGHBOR_POOL = os.environ.get("GEOAI_PROTONET_NEIGHBORS", "0") == "1"
+# Default ON: the K/T sweep that chose the deployed selector settings, the eval
+# behind the published median, and the reranker training data were all produced
+# with neighbour pooling enabled, and the live deployment sets it explicitly.
+# Defaulting it off meant any launch that forgot the env var silently ran a
+# different model from the one every measurement describes.
+PROTONET_NEIGHBOR_POOL = os.environ.get("GEOAI_PROTONET_NEIGHBORS", "1") == "1"
 
 # ---- confidence routing (GeoRouter-style, item #3) -------------------------
 # cascade="auto" runs Stage 1, then escalates to the VLM refiner ONLY when

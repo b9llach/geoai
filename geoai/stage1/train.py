@@ -89,9 +89,18 @@ class TrainConfig:
     init_from_cells_parquet: Optional[Path] = None
     seed: int = 42
     compile: bool = False
-    # Item #7: Pinpoint reaches SOTA with a FROZEN trunk + adapters. Freezing
-    # the bottom N ViT layers frees the activation memory that forces
-    # per_gpu_batch=2 + gradient checkpointing today.
+    # Freezing the bottom N ViT layers frees the activation memory that forces
+    # per_gpu_batch=2 + gradient checkpointing, and would roughly halve epoch
+    # time. MEASURE FIRST: the usual "early layers are generic and barely move"
+    # rationale is FALSE here. Comparing epoch_04 against the SigLIP2 pretrained
+    # weights, the bottom 13 layers moved 10.96% on average and the top 14 only
+    # 9.11% — geolocation leans on texture and fine detail (road surface,
+    # vegetation, marking colour), which lives early, not on object semantics,
+    # which lives late. Freezing here is a real modelling change, not free speed.
+    #
+    # NOTE: requires gradient_checkpointing=False or use_reentrant=False (see
+    # model.py) — reentrant checkpointing silently zeroes ALL backbone grads
+    # when the bottom layers are frozen.
     freeze_bottom_layers: int = 0
     gradient_checkpointing: bool = True
     country_loss_weight: float = 0.3
