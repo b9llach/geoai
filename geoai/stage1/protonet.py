@@ -83,7 +83,20 @@ class ProtoNetIndex:
         # model+raw-features on a 24GB GPU and OOM-ing a prediction. The tiny
         # per-cell slice is upcast back to fp32 in refine() for the matmul.
         if self._normalised is None:
-            self._normalised = F.normalize(self.features.float(), dim=-1).half()
+            # Chunked, not one shot. `F.normalize(self.features.float(), ...)`
+            # materialises TWO transient fp32 copies of the whole index (the
+            # upcast plus the normalize output) before the .half() lands: ~16 GB
+            # of scratch on top of the 4 GB result for 1.94M×1024, which
+            # OOMs at boot whenever the serve shares a card with vLLM or a
+            # training run. Chunking caps the transient at chunk_rows×D×4 bytes
+            # (~1 GB) and writes straight into the fp16 destination.
+            n, d = self.features.shape
+            out = torch.empty((n, d), dtype=torch.float16, device=self.features.device)
+            chunk = 262_144
+            for i in range(0, n, chunk):
+                sl = self.features[i:i + chunk]
+                out[i:i + chunk] = F.normalize(sl.float(), dim=-1).half()
+            self._normalised = out
         return self._normalised
 
     def to(self, device: torch.device | str) -> "ProtoNetIndex":
