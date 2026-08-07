@@ -757,6 +757,30 @@ async def api_load_model(req: LoadModelRequest):
     if not (target / "model.safetensors").exists():
         raise HTTPException(404, f"no model.safetensors at {target}")
 
+    # The ProtoNet index is NOT swapped with the model. Its prototypes were
+    # encoded by one specific checkpoint, and cosine similarity between two
+    # different feature spaces is meaningless — but nothing about the response
+    # would look wrong: `protonet_used` stays true, similarities stay in [0,1],
+    # and the routing thresholds keep comparing against them. Refuse the swap
+    # rather than answer confidently from mixed spaces.
+    _idx = _state.get("protonet")
+    if _idx is not None:
+        _src = getattr(_idx, "source_checkpoint", None)
+        if _src is None:
+            log.warning(
+                "loaded ProtoNet index has no source_checkpoint stamp; cannot "
+                "verify it matches %s. Rebuild the index to enable this check.",
+                target,
+            )
+        elif Path(_src).resolve() != target:
+            raise HTTPException(
+                409,
+                f"ProtoNet index was built from {_src}, not {target}. Swapping "
+                f"the model alone would score queries against prototypes from a "
+                f"different feature space. Rebuild the index for this checkpoint "
+                f"(scripts/build_protonet_index.py --ckpt {target}) and restart.",
+            )
+
     async with _state["model_lock"]:
         device = _state["device"]
         # Free the old model before loading the new one to avoid 2× GPU mem.

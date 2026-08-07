@@ -224,20 +224,30 @@ class ProtoNetIndex:
     @classmethod
     def from_file(cls, path: Path | str, device: torch.device | str = "cpu") -> "ProtoNetIndex":
         blob = torch.load(str(path), map_location=device, weights_only=True)
-        return cls(
+        idx = cls(
             features=blob["features"],
             latlngs=blob["latlngs"],
             cell_starts=blob["cell_starts"],
             level=int(blob.get("level", 9)),
         )
+        # Which checkpoint's encoder produced these prototypes. Prototypes and
+        # queries must come from the SAME feature space; mixing them silently
+        # yields meaningless cosine similarities while every status flag still
+        # reports success. Legacy indexes have no stamp — hence Optional.
+        idx.source_checkpoint = blob.get("source_checkpoint")
+        return idx
 
-    def to_file(self, path: Path | str) -> None:
+    def to_file(self, path: Path | str, source_checkpoint: str | None = None) -> None:
         torch.save({
             "features": self.features.cpu(),
             "latlngs": self.latlngs.cpu(),
             "cell_starts": self.cell_starts.cpu(),
             "level": self.level,
             "feature_dim": self.feature_dim,
+            # Stamp the producing checkpoint so a later load can refuse a
+            # mismatch instead of silently mixing feature spaces.
+            "source_checkpoint": source_checkpoint or getattr(
+                self, "source_checkpoint", None),
         }, str(path))
 
     def __repr__(self) -> str:

@@ -197,7 +197,9 @@ def main(
 
     out.parent.mkdir(parents=True, exist_ok=True)
     index = ProtoNetIndex(all_features, all_latlngs, cell_starts, level=level)
-    index.to_file(out)
+    # Stamp the producing checkpoint: prototypes and queries must share a
+    # feature space, and a stale index against a new checkpoint is silent.
+    index.to_file(out, source_checkpoint=str(Path(ckpt).resolve()))
     log.info(f"saved index → {out} ({out.stat().st_size / 1e6:.1f} MB)")
     log.info(f"summary: {index}")
 
