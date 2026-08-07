@@ -72,7 +72,17 @@ class HierarchicalGeocellClassifier(nn.Module):
             # Cuts activation memory ~3-4x for the backbone in exchange for one
             # extra forward pass. Required to fit BS≥2 on a 24 GB 4090 once
             # DDP gradient buckets are accounted for.
-            full.gradient_checkpointing_enable()
+            #
+            # use_reentrant=False is not optional here. The reentrant autograd
+            # implementation (still the transformers default) decides whether to
+            # build a graph from the *inputs'* requires_grad, so a checkpointed
+            # block whose inputs are all frozen produces NO gradient for its own
+            # trainable weights — silently, with no error. Combined with
+            # freeze_bottom_layers that zeroes gradients for the ENTIRE backbone,
+            # since the first trainable block receives frozen activations.
+            full.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": False}
+            )
         self.backbone = full.vision_model
         self.backbone_dim = self.backbone.config.hidden_size
 
