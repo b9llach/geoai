@@ -119,6 +119,7 @@ def main(
     t0 = time.time()
     n_written = 0
     greedy_r, bestk_r = [], []
+    n_parse_fail = 0
     for i, (pid, lat, lng, cn, path) in enumerate(sample, 1):
         tiles = equirect_to_perspective_tiles(
             Image.open(path).convert("RGB"), headings=DEFAULT_HEADINGS, size=tile_size)
@@ -137,7 +138,14 @@ def main(
                 temperature=0.0 if j == 0 else temperature,
             )
             if parsed is None:
-                comps.append(None); rewards.append(0.0); continue
+                # A failed call/parse is a HARNESS or format failure, not a
+                # geographic one. Scoring it 0.0 made it worse than abstaining
+                # (which also falls back to Stage 1), teaching the policy to
+                # avoid the format rather than to locate better. Score it as the
+                # fallback and count it separately so a broken endpoint shows up
+                # as a failure rate rather than as "the model got worse".
+                n_parse_fail += 1
+                comps.append(None); rewards.append(geo_similarity_reward(None)); continue
             place = (parsed.get("place") or "").strip()
             if not place or place.upper() == "NONE":
                 comps.append(parsed); rewards.append(geo_similarity_reward(None)); continue
@@ -162,6 +170,7 @@ def main(
             print(f"  {i}/{len(sample)}  mean greedy R={sum(greedy_r)/len(greedy_r):.3f}  "
                   f"best-of-{k} R={sum(bestk_r)/len(bestk_r):.3f}", flush=True)
     fh.close()
+    print(f"parse/call failures: {n_parse_fail} of {len(sample)*k} completions")
     print(f"\nwrote {n_written} groups -> {out}   ({(time.time()-t0)/60:.1f} min)")
     if greedy_r:
         g, b = sum(greedy_r)/len(greedy_r), sum(bestk_r)/len(bestk_r)

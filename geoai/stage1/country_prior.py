@@ -137,7 +137,17 @@ class CountryPrior:
             # For each cell, the maximum fraction over the top-K countries.
             mass_in_top = dist[:, top_set].max(dim=-1).values       # [V]
             keep = (mass_in_top >= keep_threshold) | no_data_mask
-            masked[b, ~keep] = float("-inf")
+            # If nothing survives, masking every cell would make the whole row
+            # -inf and softmax would return NaN — a silent corruption of the
+            # prediction rather than a visible failure. Leave the row untouched
+            # instead: an unfiltered prediction beats a NaN one.
+            if not bool(keep.any()):
+                continue
+            # -1e9, not -inf: the rest of the codebase uses a large finite
+            # sentinel so that any downstream arithmetic on the logits (temperature
+            # scaling, log-sum-exp over a subset, additive priors) cannot produce
+            # inf - inf = NaN.
+            masked[b, ~keep] = -1e9
         return masked
 
     def __repr__(self) -> str:
