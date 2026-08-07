@@ -50,17 +50,33 @@ def haversine_km(lat1, lng1, lat2, lng2) -> float:
     return 2 * R * math.asin(min(1.0, math.sqrt(a)))
 
 
-def geo_similarity_reward(pred_km: float | None, *, tau_km: float = 25.0,
-                          abstain_reward: float = 0.15) -> float:
-    """Smooth geographic reward in [0, 1].
+# GeoGuessr World map: score = 5000 * exp(-10 * d / 1491.6 km) = 5000 * exp(-d/149.16).
+# Using the game's own scale makes the reward the normalised score, so "reward"
+# and "what we are actually optimising" cannot drift apart.
+GG_TAU_KM = 149.16
 
-    exp(-d/tau) so 0 km -> 1.0, 25 km -> 0.37, 200 km -> 0.0003. A principled
-    ABSTENTION gets a small positive reward: saying "NONE" when there is no
-    evidence is genuinely the right action (90% of our rural panos have no
-    readable text), and without this the policy learns to always guess.
+# What we get by NOT overriding Stage 1 — i.e. the value of abstaining. Anchored
+# on the deployed median so the policy only overrides when it beats the fallback.
+STAGE1_FALLBACK_KM = 24.9
+
+
+def geo_similarity_reward(pred_km: float | None, *, tau_km: float = GG_TAU_KM,
+                          abstain_km: float = STAGE1_FALLBACK_KM) -> float:
+    """Normalised GeoGuessr score in [0, 1] for a Stage-2 answer.
+
+    exp(-d/149.16) is the game's own curve, so 0 km -> 1.0, 25 km -> 0.85,
+    150 km -> 0.37. The previous tau of 25 km was ~6x sharper than the objective
+    it claimed to proxy, which distorted every relative advantage.
+
+    ABSTENTION is scored as the reward of the Stage-1 answer we fall back to,
+    not an arbitrary constant. That makes the decision rule correct by
+    construction: overriding Stage 1 pays only when the VLM expects to beat it.
+    The old pairing (tau 25, abstain 0.15) made abstention optimal beyond 47 km
+    expected error — a range where the real game still pays ~3,600 of 5,000
+    points — so it trained the policy to stay silent exactly when it was useful.
     """
     if pred_km is None:
-        return abstain_reward
+        return float(math.exp(-max(0.0, abstain_km) / tau_km))
     return float(math.exp(-max(0.0, pred_km) / tau_km))
 
 
@@ -108,9 +124,18 @@ def main(
             Image.open(path).convert("RGB"), headings=DEFAULT_HEADINGS, size=tile_size)
         comps, rewards = [], []
         for j in range(k):
-            # ask_gemma is temperature-0; sample by re-calling with jitter via
-            # the env-free path — we vary the request here instead.
-            parsed, secs = ask_gemma(tiles, cn or country, headings=DEFAULT_HEADINGS)
+            # GRPO needs DIVERSE completions: the group-relative advantage is
+            # computed against the group mean, so identical samples give an
+            # advantage of exactly 0 for every completion and the run teaches
+            # nothing. ask_gemma used to hard-code temperature 0.0 and this
+            # option was never plumbed through, which made best-of-K identical
+            # to greedy by construction — and the headroom check below could
+            # only ever print "RL will not rescue it". Sample the first
+            # completion greedily as the reference, the rest at `temperature`.
+            parsed, secs = ask_gemma(
+                tiles, cn or country, headings=DEFAULT_HEADINGS,
+                temperature=0.0 if j == 0 else temperature,
+            )
             if parsed is None:
                 comps.append(None); rewards.append(0.0); continue
             place = (parsed.get("place") or "").strip()

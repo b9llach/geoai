@@ -146,6 +146,7 @@ def ask_gemma(
     url: str = VLLM_URL,
     timeout: float = 180.0,
     max_tokens: int = 600,
+    temperature: float = 0.0,
 ) -> tuple[Optional[dict], float]:
     """One multimodal call. Returns (parsed_json_or_None, seconds)."""
     prompt = _PROMPT.format(
@@ -162,7 +163,7 @@ def ask_gemma(
     body = {
         "model": model,
         "messages": [{"role": "user", "content": content}],
-        "temperature": 0.0,
+        "temperature": temperature,
         "max_tokens": max_tokens,
     }
     t0 = time.time()
