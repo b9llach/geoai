@@ -320,6 +320,32 @@ def _warm_start_from(
                  f"{len(new_countries.codes) - copied} fresh-init "
                  f"(old vocab n={old_vocab.size})")
 
+    # Cell heads load VERBATIM unless --init-from-cells-parquet was given. If the
+    # vocab was rebuilt but happens to come out the same size (adding and pruning
+    # cells can cancel), strict=False accepts the tensors silently and every cell
+    # head row now points at a different geographic cell — the model looks loaded
+    # and is scrambled. The rebuild before the next run makes this live, so
+    # verify the vocab identity rather than trusting the shapes.
+    if init_cells_parquet is None and new_cells is not None:
+        _sig_path = Path(init_from) / "cells_signature.json"
+        _cur_sig = {str(lvl): new_cells.vocab_size(lvl) for lvl in new_cells.levels}
+        if _sig_path.exists():
+            _old_sig = json.loads(_sig_path.read_text())
+            if _old_sig != _cur_sig:
+                raise ValueError(
+                    f"[warm-start] cell vocab changed since {init_from} "
+                    f"({_old_sig} -> {_cur_sig}) but --init-from-cells-parquet "
+                    f"was not given; cell heads would load verbatim and be "
+                    f"scrambled. Pass the old parquet to remap by cell_id_str."
+                )
+        else:
+            log.warning(
+                "[warm-start] %s has no cells_signature.json — cannot verify the "
+                "cell vocab matches. If it was rebuilt, pass "
+                "--init-from-cells-parquet or the cell heads load scrambled.",
+                init_from,
+            )
+
     missing, unexpected = model.load_state_dict(sd, strict=False)
     log.info(f"[warm-start] loaded {init_from}: "
              f"{len(missing)} missing, {len(unexpected)} unexpected keys")
@@ -397,6 +423,7 @@ def _save_ckpt(
     accelerator: Accelerator, path: Path, model, optimizer, scheduler,
     step: int, epoch: int,
     countries: CountryVocab | None = None,
+    cells: CellVocab | None = None,
 ):
     if accelerator.is_main_process:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -407,6 +434,13 @@ def _save_ckpt(
         (path / "meta.json").write_text(json.dumps(meta))
         if countries is not None:
             countries.to_json(path / "country_vocab.json")
+        if cells is not None:
+            # Lets a later --init-from verify the cell vocabulary is the same one
+            # these heads were trained against. Without it, a rebuilt vocab that
+            # happens to keep the same per-level sizes loads verbatim and every
+            # head row silently points at a different cell.
+            (path / "cells_signature.json").write_text(json.dumps(
+                {str(lvl): cells.vocab_size(lvl) for lvl in cells.levels}))
 
 
 @app.command()
@@ -674,6 +708,7 @@ def main(
 
     # ---- loop ---------------------------------------------------------------
     global_step = start_step
+    _n_nonfinite = 0          # non-finite losses seen this run (NaN tripwire)
     import time as _time
     for epoch in range(start_epoch, cfg.epochs):
         epoch_t0 = _time.time()
@@ -745,6 +780,24 @@ def main(
                     loss_o = offset_loss(pred_off, batch["latlng"], cell_ll, valid=valid)
                     loss = loss + cfg.offset_loss_weight * loss_o
 
+                # A single non-finite loss propagates NaN into every weight and
+                # the run continues producing plausible-looking numbers forever.
+                # On a multi-day job that is days of GPU silently wasted, so make
+                # it loud and skip the step instead of poisoning the model.
+                if not torch.isfinite(loss):
+                    _n_nonfinite += 1
+                    log.error(
+                        f"non-finite loss at step {global_step} "
+                        f"(h={loss_h.item() if torch.isfinite(loss_h) else 'nan'}, "
+                        f"#{_n_nonfinite}) — skipping batch"
+                    )
+                    optimizer.zero_grad(set_to_none=True)
+                    if _n_nonfinite > 100:
+                        raise RuntimeError(
+                            f"{_n_nonfinite} non-finite losses — aborting rather "
+                            f"than continue training on a diverged model"
+                        )
+                    continue
                 accelerator.backward(loss)
                 if accelerator.sync_gradients:
                     accelerator.clip_grad_norm_(model.parameters(), 1.0)
@@ -860,7 +913,7 @@ def main(
         ckpt = cfg.out_dir / f"epoch_{epoch:02d}"
         _save_ckpt(
             accelerator, ckpt, model, optimizer, scheduler,
-            global_step, epoch + 1, countries=countries,
+            global_step, epoch + 1, countries=countries, cells=cells,
         )
 
     accelerator.end_training()
