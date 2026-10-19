@@ -119,6 +119,13 @@ class TrainConfig:
     sigma_l9: float = 100.0
     sigma_l12: float = 20.0
     coarse_weight: float = 1.0   # loss weight on L3/L6 (fine levels stay at 1.0)
+    # Per-sample probability of conditioning a child head on the model's own
+    # detached soft parent distribution instead of the true parent. This is
+    # scheduled sampling against exposure bias. With a greedy chain, true
+    # parents are worth 17.3 -> 9.5 km median at L9 (stage1_v4/epoch_02), and
+    # teacher forcing never shows the child heads a wrong parent. UNTESTED:
+    # A/B it against 0.
+    soft_cond_prob: float = 0.0
 
     def min_count_dict(self) -> dict[int, int]:
         return {3: self.min_count_l3, 6: self.min_count_l6,
@@ -533,6 +540,11 @@ def main(
     offset_loss_weight: float = typer.Option(
         0.1, help="Weight on the offset Huber term (km scale) vs the classification CE.",
     ),
+    soft_cond_prob: float = typer.Option(
+        0.0, help="Per-sample probability of conditioning child heads on the model's own "
+                  "detached soft parent instead of the true parent (scheduled sampling "
+                  "against exposure bias). 0 = pure teacher forcing. Try 0.5.",
+    ),
     sigma_l12: float = typer.Option(
         20.0, help="Haversine-smoothing sigma (km) at L12. Default 20 is ~8.7× the "
                    "2.3km cell. Try 5 for the precision ablation."
@@ -553,6 +565,7 @@ def main(
         cells_parquet=cells_parquet, sigma_l9=sigma_l9, sigma_l12=sigma_l12,
         sigma_l3=sigma_l3, sigma_l6=sigma_l6, coarse_weight=coarse_weight,
         use_offset=use_offset, offset_loss_weight=offset_loss_weight,
+        soft_cond_prob=soft_cond_prob,
     )
     if resume_from is not None and init_from is not None:
         raise typer.BadParameter("--resume-from and --init-from are mutually exclusive")
@@ -750,6 +763,7 @@ def main(
                     teacher_forcing=batch["cell_indices"],
                     return_country=use_country,
                     return_features=cfg.use_offset,
+                    soft_cond_prob=cfg.soft_cond_prob,
                 )
                 feats = None
                 if use_country and cfg.use_offset:
@@ -848,17 +862,25 @@ def main(
                 batch = _move_batch(batch, accelerator.device)
                 out = model(
                     batch["pixel_values"], teacher_forcing=None,
-                    return_country=use_country,
+                    return_country=use_country, return_features=True,
                 )
                 if use_country:
-                    val_logits, val_country_logits = out
+                    val_logits, val_country_logits, val_feat = out
                 else:
-                    val_logits, val_country_logits = out, None
-                per_batch.append(evaluate_batch(
+                    (val_logits, val_feat), val_country_logits = out, None
+                m = evaluate_batch(
                     val_logits, batch["cell_indices"], batch["latlng"], cells,
                     country_logits=val_country_logits,
                     country_idx=batch["country_idx"] if use_country else None,
-                ))
+                )
+                # Soft-conditioned decode of the same features: heads only, so
+                # nearly free. It is the decode the serve should be using.
+                soft_logits = accelerator.unwrap_model(model).heads_forward(val_feat, soft_cond=True)
+                m["distances_km_soft_L9"] = evaluate_batch(
+                    {9: soft_logits[9]}, {9: batch["cell_indices"][9]},
+                    batch["latlng"], cells,
+                )["distances_km"]
+                per_batch.append(m)
         # Each process only ever saw its own shard of the val loader. Aggregating
         # rank 0's `per_batch` alone would report a half-sample estimate on 2 GPUs
         # — and one not comparable with the single-GPU A/B arms, whose numbers the
@@ -894,6 +916,9 @@ def main(
             log.info(
                 f"epoch {epoch} val "
                 f"median={val_metrics.get('median_km'):.1f}km "
+                f"L9_median={val_metrics.get('L9_median_km', float('nan')):.1f}km "
+                f"soft_L9_median={val_metrics.get('soft_L9_median_km', float('nan')):.1f}km "
+                f"soft_L9_score={val_metrics.get('soft_L9_geoguessr_score', float('nan')):.0f} "
                 + " ".join(f"L{lvl}_top1={val_metrics.get(f'L{lvl}_top1_acc', 0):.3f}"
                            for lvl in cells.levels)
                 + country_str
@@ -906,6 +931,8 @@ def main(
                 "mean_km": f"{val_metrics.get('mean_km', 0):.1f}",
                 "within_25km": f"{100 * val_metrics.get('within_25km', 0):.1f}%",
                 "within_200km": f"{100 * val_metrics.get('within_200km', 0):.1f}%",
+                "soft_L9_median_km": f"{val_metrics.get('soft_L9_median_km', 0):.1f}",
+                "soft_L9_score": f"{val_metrics.get('soft_L9_geoguessr_score', 0):.0f}",
             }
             for lvl in cells.levels:
                 embed_fields[f"L{lvl}_top1"] = f"{val_metrics.get(f'L{lvl}_top1_acc', 0):.3f}"

@@ -423,6 +423,11 @@ def predict_one(
     # hier-cascade masking and L6-from-L9 reranking are skipped (joint
     # achieves coherency natively).
     use_joint: bool = False,
+    # Condition each head on the probability-weighted embedding of its parent
+    # instead of the parent's argmax (see model.heads_forward). Helps a model
+    # trained with geometric sigmas (v4: 17.3 -> 13.5 km L9 median). Slightly
+    # hurts v3_long (89 -> 95 km), so it is off by default.
+    soft_cond: bool = False,
 ) -> dict:
     """Single-pano forward + (optional) ProtoNet L9 refinement + L9 fallback.
 
@@ -454,7 +459,7 @@ def predict_one(
             for shift in range(n_shifts):
                 f = model.project_pooled(view_emb, shift=shift)  # [1, proj_dim]
                 features.append(f)
-                ll = model.heads_forward(f)
+                ll = model.heads_forward(f, soft_cond=soft_cond)
                 for lvl, lg in ll.items():
                     level_logits_acc[lvl] = (level_logits_acc.get(lvl, 0) + lg)
                 if has_country_head:
@@ -466,7 +471,7 @@ def predict_one(
                 country_logits = country_logits_acc / n_shifts
         else:
             feat = model.encode_pooled(pix)                       # [1, proj_dim]
-            logits_per_level = model.heads_forward(feat)          # {lvl: [1, vocab]}
+            logits_per_level = model.heads_forward(feat, soft_cond=soft_cond)          # {lvl: [1, vocab]}
             if has_country_head:
                 country_logits = model.country_head(feat)
 

@@ -99,6 +99,38 @@ in-flight scrape moves coverage only 20% → 24.9% — new panos open new cells
 faster than they fill existing ones. Getting below ~6 km needs regression, not a
 finer grid.
 
+## The third finding: the full σ run was judged on the wrong metric
+
+`stage1_v4`, the full-corpus geometric-σ run, was stopped after 3 epochs. Its
+median improved, but its errors beyond 2500 km doubled to 10%. That tail was
+entirely the **L12 head**. Its argmax jumps continents whenever the true cell
+isn't in the ~25%-coverage L12 vocabulary. Training validation scored only that
+argmax. Decoding the *same forward pass* at L9 (8,000 val panos, no ProtoNet):
+
+| decode (stage1_v4 / epoch_02) | median | < 25 km | > 2500 km | exp. GeoGuessr |
+| --- | :---: | :---: | :---: | :---: |
+| L12 argmax (the old val metric) | 36.3 km | 43.9% | 10.25% | 4296 |
+| L9 argmax, greedy chain | 17.3 km | 58.1% | 0.14% | 4826 |
+| **L9, soft parent conditioning** | **13.5 km** | **68.0%** | 0.14% | **4879** |
+| L9 with *true* parents (oracle) | 9.5 km | 85.3% | 0.03% | 4961 |
+| v3_long / epoch_04, L9 greedy (deployed model, raw) | 89.1 km | 13.9% | 0.69% | 4646 |
+
+The soft-conditioned L9 score rises every epoch (4810 → 4852 → 4879), so the run
+was still improving when it was stopped. The oracle row measures exposure bias.
+Heads are trained teacher-forced on true parents but decoded on argmax parents,
+and L3/L6 top-1 are only 0.64 and 0.47. Conditioning on the probability-weighted
+parent embedding closes half of that gap with no retraining
+(`heads_forward(soft_cond=True)`, serve `GEOAI_SOFT_COND=1`; it hurts v3_long,
+so it stays off by default). `--soft-cond-prob` trains against the same bias
+(scheduled sampling) and is untested. Validation now logs the L9 and
+soft-L9 decodes and the expected score alongside the L12 number.
+
+Negative results on the same cache, so they aren't retried: a strict
+P(c3)·P(c6|c3)·P(c9|c6) beam is much *worse* (207 km), because the weak coarse
+heads then fix the region. A country-head product and expected-score (MBR)
+decoding add ≤ 2 points once the decode is at L9, since the tail is already
+0.14%.
+
 ## Architecture (Stage 1)
 
 | Component | Choice |

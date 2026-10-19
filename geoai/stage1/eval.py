@@ -9,6 +9,14 @@ Two families of metrics, computed per batch and aggregated externally:
    median, mean, p10, p90, and within-{1, 5, 25, 200, 750}km fractions.
    These match PLAN.md §"Phase 7 — Metrics".
 
+   The same summary is also reported for the L9 argmax (`L9_*` keys), along
+   with the expected GeoGuessr score for both. The L12-only headline hid
+   what stage1_v4 was doing. L12 covers a quarter of the world, and its
+   argmax jumps continents when the true cell is not in the vocabulary. On
+   stage1_v4/epoch_02 the L12 metric read 36 km / 10.3% beyond 2500 km,
+   while the L9 argmax from the same forward pass read 17 km / 0.14%. That
+   run was stopped as a "tail regression" that was really a metric artifact.
+
 Aggregating across batches is straightforward — concatenate the per-batch
 distance arrays and re-summarise.
 """
@@ -22,6 +30,7 @@ import torch
 from geoai.stage1.cells import PRUNED_LABEL, CellVocab
 
 WITHIN_KM_THRESHOLDS = (0.1, 1.0, 5.0, 25.0, 200.0, 750.0, 2500.0)
+GEOGUESSR_SCALE_KM = 2000.0   # World map: 5000 * exp(-d / 2000), measured against real rounds
 
 
 def _haversine_np(lat1, lng1, lat2, lng2):
@@ -66,6 +75,7 @@ def haversine_summary(distances_km: np.ndarray) -> dict:
     }
     for thr in WITHIN_KM_THRESHOLDS:
         out[f"within_{thr:g}km"] = float(np.mean(distances_km < thr))
+    out["geoguessr_score"] = float(np.mean(5000.0 * np.exp(-distances_km / GEOGUESSR_SCALE_KM)))
     return out
 
 
@@ -105,6 +115,12 @@ def evaluate_batch(
         pred[:, 0].cpu().numpy(), pred[:, 1].cpu().numpy(),
     )
     metrics["distances_km"] = d_km
+    if 9 in logits_per_level and finest != 9:
+        pred9 = predicted_latlng(logits_per_level[9], cells.centroids_tensor(9, device=true_latlng.device))
+        metrics["distances_km_L9"] = _haversine_np(
+            true_latlng[:, 0].cpu().numpy(), true_latlng[:, 1].cpu().numpy(),
+            pred9[:, 0].cpu().numpy(), pred9[:, 1].cpu().numpy(),
+        )
     return metrics
 
 
@@ -128,4 +144,10 @@ def aggregate_metrics(per_batch: list[dict], levels: tuple[int, ...]) -> dict:
 
     distances = np.concatenate([b["distances_km"] for b in per_batch])
     out.update(haversine_summary(distances))
+    # Extra decodes ride along as `distances_km_<tag>` -> `<tag>_median_km` etc.
+    tags = [k[len("distances_km_"):] for k in (per_batch[0] if per_batch else {})
+            if k.startswith("distances_km_")]
+    for tag in tags:
+        d = np.concatenate([b[f"distances_km_{tag}"] for b in per_batch])
+        out.update({f"{tag}_{k}": v for k, v in haversine_summary(d).items()})
     return out

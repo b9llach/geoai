@@ -101,6 +101,9 @@ PROTONET_TEMPERATURE = float(os.environ.get("GEOAI_PROTONET_TEMPERATURE", "0.02"
 # Defaulting it off meant any launch that forgot the env var silently ran a
 # different model from the one every measurement describes.
 PROTONET_NEIGHBOR_POOL = os.environ.get("GEOAI_PROTONET_NEIGHBORS", "1") == "1"
+# Soft parent conditioning in the hierarchical heads. Turn it on with a
+# stage1_v4+ checkpoint, where it helps. It hurts v3_long, the deployed model.
+SOFT_COND = os.environ.get("GEOAI_SOFT_COND", "0") == "1"
 
 # ---- confidence routing (GeoRouter-style, item #3) -------------------------
 # cascade="auto" runs Stage 1, then escalates to the VLM refiner ONLY when
@@ -437,6 +440,7 @@ def _build_response(pixel_values: torch.Tensor, input_label: str,
         protonet_temperature=PROTONET_TEMPERATURE,
         hier_l3_topk=0, hier_l6_topk=0, hier_l9_topk=0,
         use_joint=False,
+        soft_cond=SOFT_COND,
     )
     final_geo = reverse_geo.reverse_geocode(result["final_lat"], result["final_lng"])
 

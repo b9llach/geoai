@@ -210,11 +210,26 @@ class HierarchicalGeocellClassifier(nn.Module):
         self,
         feat: torch.Tensor,                                        # [B, proj_dim]
         teacher_forcing: Mapping[int, torch.Tensor] | None = None,
+        soft_cond: bool = False,
+        soft_cond_prob: float = 0.0,
     ) -> dict[int, torch.Tensor]:
         """Run only the hierarchical heads on already-pooled features.
 
         Split out so callers (e.g. predict.py + ProtoNet) can compute features
         once and reuse them for both classification and refinement.
+
+        Conditioning a child head on the parent's hard argmax is where most of
+        the fine-level error comes from. Measured on stage1_v4/epoch_02 (8k val
+        panos, L9 argmax): greedy 17.3 km, true parents 9.5 km. When the
+        parent is wrong the child is conditioned on a confident wrong
+        embedding. `soft_cond` conditions on the probability-weighted
+        embedding instead (softmax @ table): 17.3 -> 13.5 km median and
+        58% -> 68% within 25 km, with no retraining.
+
+        `soft_cond_prob` is the training-time fix for the same exposure bias.
+        Each sample independently swaps its teacher-forced parent for the
+        model's own detached soft parent with this probability, so the child
+        heads learn to handle the input they will actually get at inference.
         """
         logits_per_level: dict[int, torch.Tensor] = {}
         prev_embed: torch.Tensor | None = None
@@ -228,14 +243,21 @@ class HierarchicalGeocellClassifier(nn.Module):
             if i == last_i:
                 # No further levels condition on this prediction — skip the embed lookup.
                 break
+            table = self.cell_embeds[i]
             if teacher_forcing is not None and lvl in teacher_forcing:
                 tf = teacher_forcing[lvl]
                 # Pruned (-1) samples can't index the embedding; replace with argmax for those.
                 argmax = logits.argmax(dim=-1)
                 next_idx = torch.where(tf == PRUNED_LABEL, argmax, tf)
+                prev_embed = table(next_idx)
+                if soft_cond_prob > 0.0:
+                    soft = logits.detach().float().softmax(dim=-1).to(table.weight.dtype) @ table.weight
+                    swap = torch.rand(feat.shape[0], 1, device=feat.device) < soft_cond_prob
+                    prev_embed = torch.where(swap, soft, prev_embed)
+            elif soft_cond:
+                prev_embed = logits.float().softmax(dim=-1).to(table.weight.dtype) @ table.weight
             else:
-                next_idx = logits.argmax(dim=-1)
-            prev_embed = self.cell_embeds[i](next_idx)
+                prev_embed = table(logits.argmax(dim=-1))
 
         return logits_per_level
 
@@ -245,6 +267,8 @@ class HierarchicalGeocellClassifier(nn.Module):
         teacher_forcing: Mapping[int, torch.Tensor] | None = None,  # {lvl: [B] cell idx, -1 ok}
         return_country: bool = False,
         return_features: bool = False,
+        soft_cond: bool = False,
+        soft_cond_prob: float = 0.0,
     ):
         """Returns:
             * dict (default)  — {lvl: logits}
@@ -255,7 +279,10 @@ class HierarchicalGeocellClassifier(nn.Module):
         Country always precedes features when both are returned.
         """
         feat = self.encode_pooled(pixel_values)
-        logits_per_level = self.heads_forward(feat, teacher_forcing=teacher_forcing)
+        logits_per_level = self.heads_forward(
+            feat, teacher_forcing=teacher_forcing,
+            soft_cond=soft_cond, soft_cond_prob=soft_cond_prob,
+        )
 
         extras: list[torch.Tensor] = []
         if return_country and self.country_head is not None:
