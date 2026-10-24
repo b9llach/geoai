@@ -24,12 +24,23 @@ RTX 4090 workstation.
 
 ## Results
 
-Deployed model (`stage1_v3_long/epoch_04` + ProtoNet-select, $K{=}500$), evaluated
-on 4,000 random held-out test panoramas:
+Deployed model (`stage1_v4/epoch_04` + its own ProtoNet index, ProtoNet-select
+$K{=}500$, deployed 2026-10-24), against the previous `stage1_v3_long/epoch_04` on
+the same 3,000 random held-out test panoramas, with identical crops and serve
+settings:
 
-| median | mean | < 1 km | < 25 km | < 200 km | < 500 km | < 750 km |
-| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **24.9 km** | 82.8 km | 4.4% | **50.1%** | 90.2% | 98.1% | 99.1% |
+| model | median | mean | < 1 km | < 25 km | < 200 km | < 500 km | < 750 km |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **v4** (deployed) | **4.5 km** | 51.5 km | 21.7% | **80.8%** | 96.1% | 98.5% | 99.3% |
+| v3_long (previous) | 43.2 km | 158.3 km | 3.8% | 39.2% | 83.0% | 95.6% | 97.3% |
+
+v3_long measured 24.9 km on the test split in July. It scores worse here because
+about a third of today's test panos come from scrapes added after it was built:
+it gets 27.3 km on the older panos and 104 km on the newer ones, while v4 gets
+4.4 and 4.7 km. The split has no spatial separation (median 805 m from a test
+pano to the nearest train pano), so the absolute numbers are optimistic. The
+comparison between the two models is fair, because both get the same advantage.
+Per-country results are in `/data/geolocation/ops/ab_v4_vs_v3_test.txt`.
 
 ## The finding: selection, not capacity
 
@@ -113,10 +124,13 @@ argmax. Decoding the *same forward pass* at L9 (8,000 val panos, no ProtoNet):
 | L9 argmax, greedy chain | 17.3 km | 58.1% | 0.14% | 4826 |
 | **L9, soft parent conditioning** | **13.5 km** | **68.0%** | 0.14% | **4879** |
 | L9 with *true* parents (oracle) | 9.5 km | 85.3% | 0.03% | 4961 |
-| v3_long / epoch_04, L9 greedy (deployed model, raw) | 89.1 km | 13.9% | 0.69% | 4646 |
+| v3_long / epoch_04, L9 greedy (then-deployed model, raw) | 89.1 km | 13.9% | 0.69% | 4646 |
 
 The soft-conditioned L9 score rises every epoch (4810 → 4852 → 4879), so the run
-was still improving when it was stopped. The oracle row measures exposure bias.
+was still improving when it was stopped. It was resumed for epochs 3–4 and then
+plateaued (full 114k val, soft L9: 12.9 km / 4884 → 12.8 km / 4883), and
+`epoch_04` became the deployed model (see Results). Under ProtoNet-select, soft
+conditioning makes no measurable difference on the test split. The oracle row measures exposure bias.
 Heads are trained teacher-forced on true parents but decoded on argmax parents,
 and L3/L6 top-1 are only 0.64 and 0.47. Conditioning on the probability-weighted
 parent embedding closes half of that gap with no retraining
@@ -260,22 +274,24 @@ A `run.py` wrapper covers the same commands without the venv path
 .venv/bin/geoai-catalog            # CSV + GADM + S2 + climate + pop → SQLite
 .venv/bin/geoai-render-crops       # equirect → 4× 384px perspective JPEGs
 .venv/bin/geoai-split              # deterministic location-level held-out split
-.venv/bin/geoai-cell-stats --out-path .../cells_v3.parquet
+.venv/bin/geoai-cell-stats --out-path .../cells_v4.parquet
 
 # Train Stage 1 (dual-GPU)
 .venv/bin/accelerate launch --num_processes 2 .venv/bin/geoai-train-stage1 \
-  --cells-parquet .../cells_v3.parquet --country-loss-weight 0.3 \
+  --cells-parquet .../cells_v4.parquet --country-loss-weight 0.3 \
   --border-lambda 0.5 --compile \
   --sigma-l6 81.4 --sigma-l9 10.3 --sigma-l12 1.5   # geometry-derived; see above
 
 # Build the ProtoNet L9 index (supports --shard/--num-shards for dual-GPU)
 .venv/bin/python scripts/build_protonet_index.py \
-  --ckpt .../stage1_v3_long/epoch_04 --out .../epoch_04/protonet_l9.pt \
-  --cells-parquet .../cells_v3.parquet --max-per-cell 50
+  --ckpt .../stage1_v4/epoch_04 --out .../epoch_04/protonet_l9.pt \
+  --cells-parquet .../cells_v4.parquet --max-per-cell 50
 
-# Serve (FastAPI; ProtoNet-select on by default; auto-loads <ckpt>/protonet_l9.pt)
-.venv/bin/geoai-serve --ckpt .../stage1_v3_long/epoch_04 \
-  --cells-parquet .../cells_v3.parquet --device cuda:0
+# Serve (FastAPI; ProtoNet-select on by default; auto-loads <ckpt>/protonet_l9.pt).
+# Restart to change checkpoints: /api/v1/models/load swaps the model but keeps
+# the old ProtoNet index.
+.venv/bin/geoai-serve --ckpt .../stage1_v4/epoch_04 \
+  --cells-parquet .../cells_v4.parquet --device cuda:0
 ```
 
 The userscript (`script.js`, Tampermonkey) plays live on geoguessr.com against the
