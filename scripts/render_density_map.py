@@ -1,9 +1,11 @@
 """Render the training-corpus density map.
 
-Coordinates come from two places and are unioned by pano_id: the catalog
-(authoritative, but capture_date is NULL for every row) and the locs*.json scrape
-targets (which carry imageDate). Panos present only in the catalog render grey —
-rendered in green so they are separable from the dated ramp.
+Only catalog panos are plotted, because the catalog is what training reads.
+Capture years come from the locs*.json scrape targets (catalog capture_date is
+NULL for every row), joined by pano_id. Do not plot the targets themselves: a
+target can be downloaded and never ingested (e.g. ~690k panos from locs17.json),
+and those were never trained on. Panos with no year render teal, separate from
+the dated ramp.
 
     .venv/bin/python scripts/render_density_map.py
 """
@@ -45,6 +47,12 @@ def main(
     lng: dict[str, float] = {}
     yr: dict[str, int] = {}
 
+    con = sqlite3.connect(db)
+    for pid, a, b in con.execute("SELECT pano_id,lat,lng FROM panos"):
+        lat[pid] = a; lng[pid] = b
+    print(f"catalog rows: {len(lat):,}", flush=True)
+
+    n_targets = n_uncatalogued = 0
     for f in sorted(glob.glob(str(json_dir / "*.json"))):
         try:
             pts = json.load(open(f)).get("customCoordinates", [])
@@ -52,19 +60,15 @@ def main(
             continue
         for p in pts:
             pid = p["panoId"]
-            lat[pid] = p["lat"]; lng[pid] = p["lng"]
+            n_targets += 1
+            if pid not in lat:
+                n_uncatalogued += 1
+                continue
             d = str(p.get("imageDate") or "")[:4]
             if d.isdigit():
                 yr[pid] = int(d)
-    print(f"json targets: {len(lat):,}  ({len(yr):,} dated)", flush=True)
-
-    con = sqlite3.connect(db)
-    n_db = 0
-    for pid, a, b in con.execute("SELECT pano_id,lat,lng FROM panos"):
-        if pid not in lat:
-            lat[pid] = a; lng[pid] = b
-        n_db += 1
-    print(f"catalog rows: {n_db:,}   union total: {len(lat):,}", flush=True)
+    print(f"json targets: {n_targets:,} ({n_uncatalogued:,} not in the catalog, skipped); "
+          f"{len(yr):,} catalog panos dated", flush=True)
 
     ids = list(lat)
     la = np.fromiter((lat[i] for i in ids), dtype=np.float32, count=len(ids))
